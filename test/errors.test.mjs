@@ -83,12 +83,15 @@ test('loader fetch classifies supplied HTTP errors without changing success or u
   assert.equal(typeof plugin.JmdsPlugin, 'function')
   let reply = { code: 'session_rate_limited', message: 'session usage limit exceeded' }
   let code = 429
+  let retryAfter = '13'
   let snapshot = structuredClone(status)
   const server = createServer((req, res) => {
     if (req.url === '/v1/sub2api/key-status') {
       res.setHeader('content-type', 'application/json'); res.end(JSON.stringify(snapshot)); return
     }
-    res.writeHead(code, { 'content-type': 'application/json', 'retry-after': '13', 'x-request-id': 'fixture' })
+    const headers = { 'content-type': 'application/json', 'x-request-id': 'fixture' }
+    if (retryAfter) headers['retry-after'] = retryAfter
+    res.writeHead(code, headers)
     res.end(JSON.stringify(reply))
   })
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
@@ -115,6 +118,27 @@ test('loader fetch classifies supplied HTTP errors without changing success or u
     assert.match(got.body.error.message, /rate limit/i)
     reply = { code: 'API_KEY_EXPIRED', message: 'expired' }; code = 403
     got = await request(); assert.equal(got.res.headers.get('x-magpie-sign-in'), 'expired')
+    // A client-shape refusal is about the request shape, not the account: keep
+    // the body, rewrite to 400 (magpie's notePluginShape only honors
+    // X-Magpie-Shape-Refused on 400/422), and mark sign-in kept so magpie fails
+    // over without cooling or signing out the account.
+    for (const text of [
+      'This group is restricted to the official Claude Code client.',
+      'this group only allows Claude Code clients',
+      'Client not allowed to use the Claude Code compatibility path',
+    ]) {
+      reply = { code: 'CLIENT_NOT_ALLOWED', message: text }
+      got = await request()
+      assert.equal(got.res.status, 400)
+      assert.deepEqual(got.body, reply)
+      assert.equal(got.res.headers.get('x-magpie-shape-refused'), '1')
+      assert.equal(got.res.headers.get('x-magpie-sign-in'), 'kept')
+    }
+    reply = { code: 'FORBIDDEN', message: 'contact the administrator' }
+    got = await request()
+    assert.equal(got.res.status, 403)
+    assert.deepEqual(got.body, reply)
+    assert.equal(got.res.headers.get('x-magpie-shape-refused'), null)
     // ... but the two that need a reading (billing mode, reset time) are left as they are.
     reply = { error: { type: 'billing_error', message: 'billing blocked' } }
     got = await request(); assert.equal(got.res.status, 403); assert.deepEqual(got.body, reply)
@@ -135,6 +159,21 @@ test('loader fetch classifies supplied HTTP errors without changing success or u
         assert.equal(got.res.headers.get('retry-after'), c === 'session_rate_limited' ? '13' : '60')
       }
     }
+    // Concurrency and queue limits share the short-term shape: a stated wait is
+    // kept, a missing one gets a short default.
+    for (const c of ['gateway_concurrency_limit', 'gateway_queue_full']) {
+      reply = { code: c, message: 'usage limit reached: daily queue full' }
+      got = await request()
+      assert.equal(got.res.status, 429)
+      assert.equal(got.res.headers.get('retry-after'), '13')
+      assert.match(got.body.error.message, /rate limit/i)
+      assert.doesNotMatch(JSON.stringify(got.body), /usage.?limit|limit.?reached|quota|daily|weekly|monthly/i)
+      retryAfter = null
+      got = await request()
+      assert.equal(got.res.status, 429)
+      assert.equal(got.res.headers.get('retry-after'), '5')
+      retryAfter = '13'
+    }
     reply = { error: { type: 'billing_error', message: 'billing blocked' } }; code = 403
     got = await request()
     assert.equal(got.res.status, 429)
@@ -147,6 +186,33 @@ test('loader fetch classifies supplied HTTP errors without changing success or u
       assert.equal(got.res.status, 429)
       assert.equal(got.body.error?.resets_at, window === 'monthly' ? undefined : Math.floor(Date.parse(snapshot.subscription.windows.find(w => w.window === window).reset_at) / 1000))
     }
+    // A window-named code states its window even when the message does not.
+    snapshot.subscription.windows.push({ window: 'monthly', used_usd: 100, limit_usd: 100, reset_at: new Date(Date.now() + 2 * 86400_000).toISOString() })
+    await h.auth.usage(async () => auth)
+    for (const [c, w] of [['DAILY_LIMIT_EXCEEDED', 'daily'], ['WEEKLY_LIMIT_EXCEEDED', 'weekly'], ['MONTHLY_LIMIT_EXCEEDED', 'monthly']]) {
+      reply = { code: c, message: 'subscription window exhausted' }
+      got = await request()
+      assert.equal(got.res.status, 429)
+      assert.equal(got.body.error.resets_at, Math.floor(Date.parse(snapshot.subscription.windows.find(x => x.window === w).reset_at) / 1000))
+    }
+    reply = { code: 'DAILY_LIMIT_EXCEEDED', message: 'daily exhausted', error: { type: 'billing_error' } }
+    got = await request()
+    assert.equal(got.body.error.type, 'usage_limit_reached')
+    assert.notEqual(got.body.error.resets_at, undefined)
+    // A reset time the gateway states itself wins, at the error or the top level.
+    const stated = Math.floor(Date.now() / 1000) + 7200
+    reply = { code: 'DAILY_LIMIT_EXCEEDED', message: 'daily exhausted', error: { resets_at: stated } }
+    got = await request()
+    assert.deepEqual(got.body, reply)
+    assert.notEqual(got.body.error.resets_at, Math.floor(Date.parse(snapshot.subscription.windows.find(w => w.window === 'daily').reset_at) / 1000))
+    reply = { code: 'DAILY_LIMIT_EXCEEDED', message: 'daily exhausted', error: { type: 'credit_balance_low', resets_at: stated } }
+    got = await request()
+    assert.equal(got.body.error.type, 'usage_limit_reached')
+    assert.equal(got.body.error.resets_at, stated)
+    reply = { code: 'WEEKLY_LIMIT_EXCEEDED', message: 'weekly exhausted', resets_at: stated + 1 }
+    got = await request()
+    assert.equal(got.body.error.resets_at, stated + 1)
+    assert.equal(got.body.resets_at, stated + 1)
     reply = { code: 'API_KEY_EXPIRED', message: 'expired' }; code = 403
     got = await request(); assert.equal(got.res.headers.get('x-magpie-sign-in'), 'expired')
     assert.equal(got.res.status, 403)

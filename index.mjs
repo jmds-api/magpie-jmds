@@ -463,6 +463,19 @@ function observations(base) {
 // snapshot is the account's last key-status reading, or undefined before the
 // first one: only the two quota rewrites need it (billing mode, reset time);
 // the others are stated from the response alone.
+
+// A client-shape refusal says nothing about the account: keep the gateway's
+// body, rewrite to 400 (magpie's notePluginShape only honors X-Magpie-Shape-Refused
+// on 400/422), and mark it so magpie fails over without cooling or signing out.
+const SHAPE_REFUSED = [
+  /this group (?:is restricted to the official claude code client|only allows claude code clients)/i,
+  /client not allowed to use the claude code compatibility path/i,
+]
+// A subscription window is stated by its own code; a bare USAGE_LIMIT_EXCEEDED
+// has to name its window in the message.
+const QUOTA_WINDOW = { DAILY_LIMIT_EXCEEDED: "daily", WEEKLY_LIMIT_EXCEEDED: "weekly", MONTHLY_LIMIT_EXCEEDED: "monthly" }
+const BURST = ["session_rate_limited", "user_session_limit_exceeded", "gateway_concurrency_limit", "gateway_queue_full"]
+
 async function rewrite(res, snapshot) {
   if (res.ok) return res
   let body
@@ -478,15 +491,31 @@ async function rewrite(res, snapshot) {
     return Number.isFinite(t) ? Math.floor(t / 1000) : undefined
   }
   const quota = reset => ({ error: { type: "usage_limit_reached", message: "Usage limit exceeded", ...(reset !== undefined ? { resets_at: reset } : {}) } })
+  const given = value => typeof value === "number" && Number.isFinite(value) && value > 0 ? value : undefined
+  if (status === 403 && SHAPE_REFUSED.some(re => re.test(message))) {
+    headers.set("X-Magpie-Shape-Refused", "1")
+    headers.set("X-Magpie-Sign-In", "kept")
+    return new Response(res.body, { status: 400, headers })
+  }
   if (status === 403 && has("API_KEY_EXPIRED")) {
     headers.set("X-Magpie-Sign-In", "expired")
     return new Response(res.body, { status, statusText: res.statusText, headers })
   }
-  if (status === 429 && has("USAGE_LIMIT_EXCEEDED")) {
-    const window = ["daily", "weekly", "monthly"].find(w => new RegExp(`\\b${w}\\b`, "i").test(message))
-    const reset = window && at(snapshot?.subscription?.windows?.find(w => w.window === window)?.reset_at)
-    if (reset === undefined || !window) return res
-    next = { ...body, error: { ...(typeof body.error === "object" ? body.error : {}), resets_at: reset } }
+  const quotaCode = codes.find(c => typeof c === "string" && (c === "USAGE_LIMIT_EXCEEDED" || Object.hasOwn(QUOTA_WINDOW, c)))
+  if (status === 429 && quotaCode) {
+    // A reset time the gateway states itself is the newest truth; one only at
+    // the body's top level is moved into the error where magpie reads it.
+    const errObj = typeof body.error === "object" && body.error !== null ? body.error : {}
+    const badCreditType = typeof errObj.type === "string" && /credit|balance|billing/i.test(errObj.type)
+    const errReset = given(errObj.resets_at)
+    const topReset = given(body?.resets_at)
+    if (errReset !== undefined && !badCreditType) return res
+    const reset = errReset ?? topReset ?? (() => {
+      const window = QUOTA_WINDOW[quotaCode] ?? ["daily", "weekly", "monthly"].find(w => new RegExp(`\\b${w}\\b`, "i").test(message))
+      return window && at(snapshot?.subscription?.windows?.find(w => w.window === window)?.reset_at)
+    })()
+    if (reset === undefined) return res
+    next = { ...body, error: { ...errObj, resets_at: reset, ...(badCreditType ? { type: "usage_limit_reached" } : {}) } }
   } else if (status === 403 && has("billing_error") && snapshot?.group?.billing_mode === "subscription") {
     const resets = (snapshot.subscription?.windows ?? []).filter(w => w.used_usd >= w.limit_usd && w.limit_usd > 0).map(w => at(w.reset_at)).filter(t => t !== undefined)
     status = 429
@@ -494,9 +523,10 @@ async function rewrite(res, snapshot) {
   } else if (status === 403 && (has("SUBSCRIPTION_INVALID") || has("SUBSCRIPTION_NOT_FOUND"))) {
     status = 402
     next = { error: { type: "payment_required", message: "Subscription unavailable" } }
-  } else if (status === 429 && (has("session_rate_limited") || has("user_session_limit_exceeded"))) {
+  } else if (status === 429 && BURST.some(has)) {
     next = { error: { type: "rate_limit_error", message: "Rate limit: too many requests" } }
     if (has("user_session_limit_exceeded")) headers.set("Retry-After", "60")
+    else if (!headers.has("retry-after") && (has("gateway_concurrency_limit") || has("gateway_queue_full"))) headers.set("Retry-After", "5")
   } else return res
   headers.delete("content-length")
   headers.delete("content-encoding")
