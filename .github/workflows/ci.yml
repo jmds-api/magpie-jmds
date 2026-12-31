@@ -55,6 +55,7 @@ jobs:
         if: always()
         with:
           name: e2e-fork
+          retention-days: 3
           path: test/artifacts/
           if-no-files-found: warn
 
@@ -76,5 +77,6 @@ jobs:
         if: always()
         with:
           name: e2e-fallback
+          retention-days: 3
           path: test/artifacts/
           if-no-files-found: warn
